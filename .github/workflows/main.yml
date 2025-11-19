@@ -1,0 +1,100 @@
+name: iKurdBlitz Eternal
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Configure RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          
+          Restart-Service -Name TermService -Force
+
+      - name: Create Permanent User
+        run: |
+          $securePass = ConvertTo-SecureString "yad1122" -AsPlainText -Force
+          New-LocalUser -Name "iKurdBlitz" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "iKurdBlitz"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "iKurdBlitz"
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Setup Tailscale Connection
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=eternal-rdp-$env:GITHUB_RUN_ID --reset --accept-routes --accept-dns
+          
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 30) {
+              Start-Sleep -Seconds 10
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Host "Continuing without Tailscale IP - will use local connection"
+          } else {
+              echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+          }
+
+      - name: Configure Network Resilience
+        run: |
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "KeepAliveTime" -Value 300000
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "KeepAliveInterval" -Value 1000
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "TcpMaxDataRetransmissions" -Value 10
+          
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "MaxConnectionTime" -Value 0
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "MaxDisconnectionTime" -Value 0
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "MaxIdleTime" -Value 0
+
+      - name: Create Simple Watchdog
+        run: |
+          $scriptContent = 'while ($true) { try { $rdp = Get-Service TermService; if ($rdp.Status -ne "Running") { Start-Service TermService }; $ts = Get-Process tailscale -ErrorAction SilentlyContinue; if (-not $ts) { & "$env:ProgramFiles\Tailscale\tailscale.exe" up --reset } } catch { } Start-Sleep 60 }'
+          $scriptContent | Out-File -FilePath "C:\watchdog.ps1" -Encoding UTF8
+
+      - name: Configure System Power
+        run: |
+          powercfg -change -standby-timeout-ac 0
+          powercfg -change -hibernate-timeout-ac 0
+          powercfg -change -monitor-timeout-ac 0
+
+      - name: Start Background Services
+        run: |
+          Start-Process powershell.exe -ArgumentList "-WindowStyle Hidden -File C:\watchdog.ps1"
+
+      - name: Show Connection Details
+        run: |
+          $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null
+          if (-not $tsIP) { $tsIP = "Reconnecting..." }
+          
+          Write-Host "=========================================="
+          Write-Host "PERMANENT RDP - NEVER STOPS"
+          Write-Host "=========================================="
+          Write-Host "Tailscale IP: $tsIP"
+          Write-Host "Username: iKurdBlitz" 
+          Write-Host "Password: yad1122"
+          Write-Host "=========================================="
+
+      - name: Infinite Keep Alive
+        run: |
+          while ($true) {
+              $time = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+              Write-Host "[$time] iKurdBlitz Eternal RDP - RUNNING"
+              Start-Sleep -Seconds 864000
+          }
